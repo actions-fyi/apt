@@ -65,7 +65,7 @@ jobs:
     if: github.event_name != 'pull_request'
     # Talks to OpenBao, the apt repository and R2's S3 API, whose host OpenBao names at run time,
     # so not on the egress firewall runner.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     # OpenBao's apt-resign role requires this environment, which only main may deploy to. The
     # merge queue's test role asks for none.
