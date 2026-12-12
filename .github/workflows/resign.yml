@@ -28,16 +28,29 @@ name: Re-sign
 # manual run, in the environment cloudflare, which only main may deploy to. Its policies are
 # release-signing (sign with the release key) and apt-repo (R2 credentials of the bucket
 # actions-fyi-apt). The OpenBao token and the R2 credentials never leave the step that gets them.
+#
+# In the merge queue, the job tests a change to this file before it merges, against the real
+# OpenBao but without the release key and without the bucket: it logs in as the role
+# apt-resign-test, which accepts only this file in this repository's merge queue,
+# refs/heads/gh-readonly-queue/main/*, and whose only policy signs with the test key. Read Index
+# writes a test index, the suite test, instead of reading the repository; Check Index has nothing
+# signed to verify and is skipped; Re-date, Sign Index and Check Signatures run as they do on main,
+# with the test key; Upload Index is skipped. A pull request runs nothing, since OpenBao accepts no
+# pull request's token: the job is skipped, which passes a required check, and the merge queue
+# runs the test.
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+  pull_request:
+  merge_group:
 
 permissions: {}
 
-# One run at a time; a run never cancels another's uploads.
+# One run on main at a time; a run never cancels another's uploads. Each merge group entry has its
+# own ref, refs/heads/gh-readonly-queue/main/pr-<number>-<sha>, so tests never wait for main.
 concurrency:
-  group: resign
+  group: resign-${{ github.event_name == 'merge_group' && github.ref || 'main' }}
   cancel-in-progress: false
 
 defaults:
@@ -47,15 +60,17 @@ defaults:
 jobs:
   resign:
     name: Re-sign
+    if: github.event_name != 'pull_request'
     # Talks to OpenBao, the apt repository and R2's S3 API, whose host OpenBao names at run time,
     # so not on the egress firewall runner.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # OpenBao's apt-resign role requires this environment, which only main may deploy to.
-    environment: cloudflare
+    # OpenBao's apt-resign role requires this environment, which only main may deploy to. The
+    # merge queue's test role asks for none.
+    environment: ${{ github.event_name != 'merge_group' && 'cloudflare' || '' }}
     permissions:
-      id-token: write # Request the OIDC token that OpenBao's apt-resign role checks
-    # The deployment, as constants, not inputs.
+      id-token: write # Request the OIDC token that OpenBao's apt-resign or apt-resign-test role checks
+    # The deployment, as constants, not inputs. The merge queue's test uses the test role and key.
     env:
       APT_URL: https://apt.actions.fyi
       SUITES: stable prerelease
@@ -63,12 +78,16 @@ jobs:
       OPENBAO_ADDRESS: https://secrets.actions.fyi
       OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
       OPENBAO_AUTH_PATH: github-actions
-      OPENBAO_ROLE: apt-resign
+      OPENBAO_ROLE: ${{ github.event_name == 'merge_group' && 'apt-resign-test' || 'apt-resign' }}
       OPENBAO_GPG_MOUNT: gpg
       OPENBAO_CREDENTIALS: cloudflare/creds/apt-repo
       R2_BUCKET: actions-fyi-apt
-      RELEASE_KEY: release
-      RELEASE_KEY_FINGERPRINT: 104cff17376ec4cdfc797e1a93c2981685216dbf
+      RELEASE_KEY: ${{ github.event_name == 'merge_group' && 'test' || 'release' }}
+      # The fingerprints are as `bao read gpg/keys/<key>` shows them.
+      RELEASE_KEY_FINGERPRINT: >-
+        ${{ github.event_name == 'merge_group'
+        && 'ddec821171e81c41f2fbc81fc2df8d76429ff53c'
+        || '104cff17376ec4cdfc797e1a93c2981685216dbf' }}
     steps:
       - name: Create Directories
         id: dirs
@@ -78,17 +97,41 @@ jobs:
             echo "gnupg=$(mktemp -d "$RUNNER_TEMP/resign-gnupg.XXXXXXXX")"
           } >> "$GITHUB_OUTPUT"
       # Writes, for each suite that exists, <suite>/Release and <suite>/InRelease, and the release key
-      # as key.asc. Check Index trusts none of them until it has verified them.
+      # as key.asc. Check Index trusts none of them until it has verified them. In the merge queue,
+      # it writes the test index as test/Release.signed, the text Check Index would have verified.
       - name: Read Index
         id: read
         uses: actions/github-script@v9.0.0
         env:
           WORK: ${{ steps.dirs.outputs.work }}
+          TEST: ${{ github.event_name == 'merge_group' }}
         with:
           script: |
             const fs = require('node:fs');
             const path = require('node:path');
             const { APT_URL, SUITES, WORK } = process.env;
+            if (process.env.TEST === 'true') {
+              const stamp = (date) => date.toUTCString().replace(/GMT$/, '+0000');
+              const date = new Date(Date.now() - 3600000);
+              fs.mkdirSync(path.join(WORK, 'test'));
+              fs.writeFileSync(path.join(WORK, 'test', 'Release.signed'), [
+                'Origin: actions-fyi',
+                'Label: actions-fyi',
+                'Suite: test',
+                'Codename: test',
+                `Date: ${stamp(date)}`,
+                `Valid-Until: ${stamp(new Date(date.getTime() + 7 * 86400000))}`,
+                'Architectures: amd64',
+                'Components: main',
+                `Description: Re-sign test of ${process.env.GITHUB_REPOSITORY} ${process.env.GITHUB_REF} at ${process.env.GITHUB_SHA}`,
+                'Acquire-By-Hash: yes',
+                'SHA256:',
+                ' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 main/binary-amd64/Packages',
+                '',
+              ].join('\n'));
+              core.setOutput('suites', 'test');
+              return;
+            }
             const read = async (file) => {
               const fresh = `run=${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
               const response = await fetch(`${APT_URL}/${file}?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
@@ -126,7 +169,7 @@ jobs:
       # VALIDSIG's last field is the primary key's fingerprint. gpg writes the signed text to
       # <suite>/Release.signed; the step stops unless the signature is the release key's.
       - name: Check Index
-        if: steps.read.outputs.suites != ''
+        if: steps.read.outputs.suites != '' && github.event_name != 'merge_group'
         env:
           WORK: ${{ steps.dirs.outputs.work }}
           GNUPGHOME: ${{ steps.dirs.outputs.gnupg }}
@@ -188,7 +231,8 @@ jobs:
               fs.writeFileSync(path.join(WORK, suite, 'Release.new'), lines.join('\n'));
             }
       # Logs in with the job's OIDC token, checks the release key's fingerprint and signs, all in one
-      # step, so the OpenBao token never leaves this script.
+      # step, so the OpenBao token never leaves this script. In the merge queue, it writes the test
+      # key, whose fingerprint it has just checked, as key.asc for Check Signatures.
       - name: Sign Index
         if: steps.read.outputs.suites != ''
         uses: actions/github-script@v9.0.0
@@ -197,6 +241,7 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           WORK: ${{ steps.dirs.outputs.work }}
           SUITES: ${{ steps.read.outputs.suites }}
+          TEST: ${{ github.event_name == 'merge_group' }}
         with:
           script: |
             const fs = require('node:fs');
@@ -237,6 +282,7 @@ jobs:
                 core.setFailed(`OpenBao's ${env.RELEASE_KEY} key has the fingerprint ${key.fingerprint}, not the pinned ${env.RELEASE_KEY_FINGERPRINT}.`);
                 return;
               }
+              if (env.TEST === 'true') fs.writeFileSync(path.join(env.WORK, 'key.asc'), key.public_key);
               for (const suite of env.SUITES.split(' ')) {
                 const input = fs.readFileSync(path.join(env.WORK, suite, 'Release.new')).toString('base64');
                 for (const [format, out] of [['clearsign', 'InRelease.new'], ['ascii-armor', 'Release.gpg.new']]) {
@@ -258,6 +304,9 @@ jobs:
           SUITES: ${{ steps.read.outputs.suites }}
         run: |
           set -euo pipefail
+          # Check Index imported the release key already; in the merge queue, this imports the test key.
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --quiet --import "$WORK/key.asc"
           normalize() {
             awk '{ sub(/[ \t\r]+$/, ""); line[NR] = $0 }
               END { n = NR; while (n > 0 && line[n] == "") n--; for (i = 1; i <= n; i++) print line[i] }' "$1"
@@ -285,7 +334,7 @@ jobs:
       # AWS Signature Version 4, which R2's S3 API takes, over the bytes' SHA-256. A new R2
       # credential can take some seconds to work, so a refused upload is tried again.
       - name: Upload Index
-        if: steps.read.outputs.suites != ''
+        if: steps.read.outputs.suites != '' && github.event_name != 'merge_group'
         uses: actions/github-script@v9.0.0
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
