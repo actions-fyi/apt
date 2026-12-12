@@ -25,7 +25,7 @@ name: Re-sign
 #   from OpenBao and uploads Release, Release.gpg and InRelease, in that order.
 #
 # OpenBao's apt-resign role accepts only this file on main of this repository, on a schedule or a
-# manual run, in the environment release, which only main may deploy to. Its policies are
+# manual run, in the environment cloudflare, which only main may deploy to. Its policies are
 # release-signing (sign with the release key) and apt-repo (R2 credentials of the bucket
 # actions-fyi-apt). The OpenBao token and the R2 credentials never leave the step that gets them.
 on:
@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # OpenBao's apt-resign role requires this environment, which only main may deploy to.
-    environment: release
+    environment: cloudflare
     permissions:
       id-token: write # Request the OIDC token that OpenBao's apt-resign role checks
     # The deployment, as constants, not inputs.
