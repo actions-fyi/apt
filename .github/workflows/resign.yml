@@ -1,0 +1,404 @@
+name: Re-sign
+# Keeps the org's apt repository at https://apt.actions.fyi valid between releases. The Apt jobs
+# of _distribute.yml in actions-fyi/shared-workflows write each suite's Release with a Valid-Until
+# 7 days after its Date, so a mirror or an attacker can't keep serving an old index for longer than
+# that. Once a day, this workflow moves Date and Valid-Until on and signs the suite's Release again
+# with the org's release key in OpenBao. Nothing else changes: no package, no Packages file, no
+# hash in Release. Six failed runs in a row still leave the index valid.
+#
+# For each suite, stable and prerelease:
+# - Read Index reads Release and InRelease from the repository, uncached, and the release key from
+#   https://apt.actions.fyi/actions-fyi.asc. A suite that doesn't exist yet is skipped.
+# - Check Index verifies that InRelease is signed by the release key, whose fingerprint is pinned
+#   here, and keeps the text it signs. The job re-dates only that text, never whatever the bucket
+#   holds, so a Release that differs from it, such as one a failed upload left behind, is replaced.
+# - Re-date refuses an index whose Valid-Until (or, for an index from before Valid-Until, its Date
+#   and 7 days) has passed: re-signing it would revive an index an attacker may have put back, and
+#   a lapsed index needs a release, or a person to look, not a re-sign. It writes the new Release:
+#   the signed text with a new Date, and a Valid-Until 7 days after it.
+# - Sign Index logs in to OpenBao with the job's OIDC token and signs the new Release with the
+#   release key: clearsigned as InRelease, detached as Release.gpg.
+# - Check Signatures verifies both against the pinned fingerprint, and InRelease's text against
+#   the new Release.
+# - Upload Index reads Release and InRelease once more and skips the suite if a release changed
+#   either meanwhile; the release's own Release has a fresh Valid-Until. It then reads short-lived R2 credentials
+#   from OpenBao and uploads Release, Release.gpg and InRelease, in that order.
+#
+# OpenBao's apt-resign role accepts only this file on main of this repository, on a schedule or a
+# manual run. Its policies are release-signing (sign with the release key) and apt-repo (R2
+# credentials of the bucket actions-fyi-apt). The OpenBao token and the R2 credentials never leave
+# the step that gets them.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time; a run never cancels another's uploads.
+concurrency:
+  group: resign
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resign:
+    name: Re-sign
+    # Talks to OpenBao, the apt repository and R2's S3 API, whose host OpenBao names at run time,
+    # so not on the egress firewall runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's apt-resign role checks
+    # The deployment, as constants, not inputs.
+    env:
+      APT_URL: https://apt.actions.fyi
+      SUITES: stable prerelease
+      VALID_DAYS: "7"
+      OPENBAO_ADDRESS: https://secrets.actions.fyi
+      OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
+      OPENBAO_AUTH_PATH: github-actions
+      OPENBAO_ROLE: apt-resign
+      OPENBAO_GPG_MOUNT: gpg
+      OPENBAO_CREDENTIALS: cloudflare/creds/apt-repo
+      R2_BUCKET: actions-fyi-apt
+      RELEASE_KEY: release
+      RELEASE_KEY_FINGERPRINT: 104cff17376ec4cdfc797e1a93c2981685216dbf
+    steps:
+      - name: Create Directories
+        id: dirs
+        run: |
+          {
+            echo "work=$(mktemp -d "$RUNNER_TEMP/resign.XXXXXXXX")"
+            echo "gnupg=$(mktemp -d "$RUNNER_TEMP/resign-gnupg.XXXXXXXX")"
+          } >> "$GITHUB_OUTPUT"
+      # Writes, for each suite that exists, <suite>/Release and <suite>/InRelease, and the release key
+      # as key.asc. Check Index trusts none of them until it has verified them.
+      - name: Read Index
+        id: read
+        uses: actions/github-script@v9.0.0
+        env:
+          WORK: ${{ steps.dirs.outputs.work }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { APT_URL, SUITES, WORK } = process.env;
+            const read = async (file) => {
+              const fresh = `run=${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
+              const response = await fetch(`${APT_URL}/${file}?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
+              if (response.status === 404) return null;
+              if (!response.ok) throw new Error(`Reading ${APT_URL}/${file} failed with HTTP ${response.status}.`);
+              return response.text();
+            };
+
+            const key = await read('actions-fyi.asc');
+            if (key === null) {
+              core.setFailed(`${APT_URL}/actions-fyi.asc doesn't exist.`);
+              return;
+            }
+            fs.writeFileSync(path.join(WORK, 'key.asc'), key);
+
+            const suites = [];
+            for (const suite of SUITES.split(' ')) {
+              const release = await read(`dists/${suite}/Release`);
+              const inRelease = await read(`dists/${suite}/InRelease`);
+              if (release === null && inRelease === null) {
+                core.info(`The suite ${suite} doesn't exist yet.`);
+                continue;
+              }
+              if (release === null || inRelease === null) {
+                core.setFailed(`The suite ${suite} has only one of Release and InRelease.`);
+                return;
+              }
+              fs.mkdirSync(path.join(WORK, suite));
+              fs.writeFileSync(path.join(WORK, suite, 'Release'), release);
+              fs.writeFileSync(path.join(WORK, suite, 'InRelease'), inRelease);
+              suites.push(suite);
+            }
+            if (suites.length === 0) core.notice('No suite exists yet; nothing to re-sign.');
+            core.setOutput('suites', suites.join(' '));
+      # VALIDSIG's last field is the primary key's fingerprint. gpg writes the signed text to
+      # <suite>/Release.signed; the step stops unless the signature is the release key's.
+      - name: Check Index
+        if: steps.read.outputs.suites != ''
+        env:
+          WORK: ${{ steps.dirs.outputs.work }}
+          GNUPGHOME: ${{ steps.dirs.outputs.gnupg }}
+          SUITES: ${{ steps.read.outputs.suites }}
+        run: |
+          set -euo pipefail
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --quiet --import "$WORK/key.asc"
+          normalize() {
+            awk '{ sub(/[ \t\r]+$/, ""); line[NR] = $0 }
+              END { n = NR; while (n > 0 && line[n] == "") n--; for (i = 1; i <= n; i++) print line[i] }' "$1"
+          }
+          for suite in $SUITES; do
+            status=$(gpg --batch --status-fd 1 --output "$WORK/$suite/Release.signed" --verify "$WORK/$suite/InRelease" 2>/dev/null) || true
+            if ! grep -qiE "^\[GNUPG:\] VALIDSIG .* $RELEASE_KEY_FINGERPRINT\$" <<< "$status"; then
+              echo "::error::The suite $suite's InRelease isn't signed by the release key."
+              exit 1
+            fi
+            if ! cmp -s <(normalize "$WORK/$suite/Release.signed") <(normalize "$WORK/$suite/Release"); then
+              echo "::warning::The suite $suite's Release differs from the text its InRelease signs; re-signing that text replaces it."
+            fi
+            echo "The suite $suite's InRelease is signed by the release key."
+          done
+      - name: Re-date
+        if: steps.read.outputs.suites != ''
+        uses: actions/github-script@v9.0.0
+        env:
+          WORK: ${{ steps.dirs.outputs.work }}
+          SUITES: ${{ steps.read.outputs.suites }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { SUITES, VALID_DAYS, WORK } = process.env;
+            // The format apt-ftparchive writes: Sat, 12 Dec 2026 18:16:11 +0000.
+            const stamp = (date) => date.toUTCString().replace(/GMT$/, '+0000');
+            const now = new Date();
+            for (const suite of SUITES.split(' ')) {
+              // gpg ends the signed text with one more line break than the file had.
+              const release = fs.readFileSync(path.join(WORK, suite, 'Release.signed'), 'utf8').replace(/\n+$/, '\n');
+              const field = (name) => release.match(new RegExp(`^${name}:[ \\t]*(.*)$`, 'm'))?.[1].trim();
+              const until = field('Valid-Until')
+                ? Date.parse(field('Valid-Until'))
+                : Date.parse(field('Date')) + Number(VALID_DAYS) * 86400000;
+              if (Number.isNaN(until)) {
+                core.setFailed(`The suite ${suite}'s Release has no date that parses.`);
+                return;
+              }
+              if (until <= Date.now()) {
+                core.setFailed(`The suite ${suite}'s index lapsed on ${new Date(until).toISOString()}. Re-signing would revive it; publish a release, or check the repository.`);
+                return;
+              }
+              core.info(`The suite ${suite}'s index is valid until ${new Date(until).toISOString()}.`);
+              const lines = release.split('\n').filter((line) => !line.startsWith('Valid-Until:'));
+              const date = lines.findIndex((line) => line.startsWith('Date:'));
+              lines.splice(date, 1,
+                `Date: ${stamp(now)}`,
+                `Valid-Until: ${stamp(new Date(now.getTime() + Number(VALID_DAYS) * 86400000))}`);
+              fs.writeFileSync(path.join(WORK, suite, 'Release.new'), lines.join('\n'));
+            }
+      # Logs in with the job's OIDC token, checks the release key's fingerprint and signs, all in one
+      # step, so the OpenBao token never leaves this script.
+      - name: Sign Index
+        if: steps.read.outputs.suites != ''
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          WORK: ${{ steps.dirs.outputs.work }}
+          SUITES: ${{ steps.read.outputs.suites }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const env = process.env;
+            for (const name of ['CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET']) {
+              if (!env[name] || !/^[A-Za-z0-9._-]+$/.test(env[name])) {
+                core.setFailed(`The secret ${name} isn't set, or holds more than letters, digits, '.', '_' and '-'.`);
+                return;
+              }
+            }
+            const access = { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET };
+            let token = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(token && { 'X-Vault-Token': token }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              // OpenBao's own errors say what failed; Access answers with a page, which isn't printed.
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw new Error(`${method} ${route} failed with HTTP ${response.status}.`);
+              }
+              return data;
+            };
+
+            const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+            try {
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
+              token = login.auth.client_token;
+              core.setSecret(token);
+              const { data: key } = await bao('GET', `${env.OPENBAO_GPG_MOUNT}/keys/${env.RELEASE_KEY}`);
+              if (key.fingerprint !== env.RELEASE_KEY_FINGERPRINT) {
+                core.setFailed(`OpenBao's ${env.RELEASE_KEY} key has the fingerprint ${key.fingerprint}, not the pinned ${env.RELEASE_KEY_FINGERPRINT}.`);
+                return;
+              }
+              for (const suite of env.SUITES.split(' ')) {
+                const input = fs.readFileSync(path.join(env.WORK, suite, 'Release.new')).toString('base64');
+                for (const [format, out] of [['clearsign', 'InRelease.new'], ['ascii-armor', 'Release.gpg.new']]) {
+                  const { data } = await bao('POST', `${env.OPENBAO_GPG_MOUNT}/sign/${env.RELEASE_KEY}`, { input, format, algorithm: 'sha2-512' });
+                  fs.writeFileSync(path.join(env.WORK, suite, out), data.signature);
+                }
+                core.info(`Signed the suite ${suite}'s new Release.`);
+              }
+            } catch (error) {
+              core.setFailed(`Signing with OpenBao failed: ${error.message}`);
+            } finally {
+              if (token) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+      - name: Check Signatures
+        if: steps.read.outputs.suites != ''
+        env:
+          WORK: ${{ steps.dirs.outputs.work }}
+          GNUPGHOME: ${{ steps.dirs.outputs.gnupg }}
+          SUITES: ${{ steps.read.outputs.suites }}
+        run: |
+          set -euo pipefail
+          normalize() {
+            awk '{ sub(/[ \t\r]+$/, ""); line[NR] = $0 }
+              END { n = NR; while (n > 0 && line[n] == "") n--; for (i = 1; i <= n; i++) print line[i] }' "$1"
+          }
+          for suite in $SUITES; do
+            dir="$WORK/$suite"
+            status=$(gpg --batch --status-fd 1 --output "$dir/InRelease.new.text" --verify "$dir/InRelease.new" 2>/dev/null) || true
+            if ! grep -qiE "^\[GNUPG:\] VALIDSIG .* $RELEASE_KEY_FINGERPRINT\$" <<< "$status"; then
+              echo "::error::The suite $suite's new InRelease doesn't verify against the release key."
+              exit 1
+            fi
+            if ! cmp -s <(normalize "$dir/InRelease.new.text") <(normalize "$dir/Release.new"); then
+              echo "::error::The suite $suite's new InRelease signs other text than its new Release."
+              exit 1
+            fi
+            status=$(gpg --batch --status-fd 1 --verify "$dir/Release.gpg.new" "$dir/Release.new" 2>/dev/null) || true
+            if ! grep -qiE "^\[GNUPG:\] VALIDSIG .* $RELEASE_KEY_FINGERPRINT\$" <<< "$status"; then
+              echo "::error::The suite $suite's new Release.gpg doesn't verify against the release key."
+              exit 1
+            fi
+            echo "Verified the suite $suite's new signatures."
+          done
+      # Logs in with the job's OIDC token, reads R2 credentials and uploads, all in one step, so
+      # neither the OpenBao token nor the credentials leave this script. Uploads sign requests with
+      # AWS Signature Version 4, which R2's S3 API takes, over the bytes' SHA-256. A new R2
+      # credential can take some seconds to work, so a refused upload is tried again.
+      - name: Upload Index
+        if: steps.read.outputs.suites != ''
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          WORK: ${{ steps.dirs.outputs.work }}
+          SUITES: ${{ steps.read.outputs.suites }}
+        with:
+          script: |
+            const crypto = require('node:crypto');
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const env = process.env;
+
+            // A release that published meanwhile wrote its own index, with a fresh Valid-Until;
+            // uploading over it would drop its packages from the index.
+            const suites = [];
+            for (const suite of env.SUITES.split(' ')) {
+              let changed = false;
+              for (const file of ['Release', 'InRelease']) {
+                const fresh = `run=${env.GITHUB_RUN_ID}.${env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
+                const response = await fetch(`${env.APT_URL}/dists/${suite}/${file}?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
+                if (!response.ok) {
+                  core.setFailed(`Reading the suite ${suite}'s ${file} again failed with HTTP ${response.status}.`);
+                  return;
+                }
+                if (await response.text() !== fs.readFileSync(path.join(env.WORK, suite, file), 'utf8')) changed = true;
+              }
+              if (changed) {
+                core.notice(`The suite ${suite}'s index changed during this run, so a release published it; skipping it.`);
+                continue;
+              }
+              suites.push(suite);
+            }
+            if (suites.length === 0) return;
+
+            const access = { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET };
+            let token = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(token && { 'X-Vault-Token': token }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw new Error(`${method} ${route} failed with HTTP ${response.status}.`);
+              }
+              return data;
+            };
+
+            const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+            let credentials;
+            try {
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
+              token = login.auth.client_token;
+              core.setSecret(token);
+              ({ data: credentials } = await bao('GET', env.OPENBAO_CREDENTIALS));
+            } catch (error) {
+              core.setFailed(`Getting R2 credentials from OpenBao failed: ${error.message}`);
+              return;
+            } finally {
+              if (token) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+            const { r2_access_key_id: id, r2_secret_access_key: secret, r2_endpoint: endpoint } = credentials ?? {};
+            if (!id || !secret || !/^https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com$/.test(endpoint ?? '')) {
+              core.setFailed(`${env.OPENBAO_CREDENTIALS} returned no R2 access key, secret and endpoint.`);
+              return;
+            }
+            core.setSecret(secret);
+
+            const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
+            const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
+            const put = async (key, body) => {
+              const url = new URL(`${endpoint}/${env.R2_BUCKET}/${key}`);
+              const time = new Date().toISOString().replace(/[-:]|\.\d{3}/g, '');
+              const day = time.slice(0, 8);
+              const hash = sha256(body);
+              const headers = {
+                'cache-control': 'no-cache',
+                'content-type': 'text/plain; charset=utf-8',
+                host: url.host,
+                'x-amz-content-sha256': hash,
+                'x-amz-date': time,
+              };
+              const names = Object.keys(headers).sort();
+              const request = ['PUT', url.pathname, '', ...names.map((name) => `${name}:${headers[name]}`), '', names.join(';'), hash].join('\n');
+              const scope = `${day}/auto/s3/aws4_request`;
+              const signing = ['aws4_request', 's3', 'auto', day].reduceRight((k, part) => hmac(k, part), `AWS4${secret}`);
+              const signature = crypto.createHmac('sha256', signing)
+                .update(['AWS4-HMAC-SHA256', time, scope, sha256(request)].join('\n')).digest('hex');
+              const { host, ...sent } = headers;
+              sent.authorization = `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=${names.join(';')}, Signature=${signature}`;
+              return fetch(url, { method: 'PUT', headers: sent, body });
+            };
+            for (const suite of suites) {
+              // Release first and InRelease last, as _distribute.yml uploads them.
+              for (const [file, local] of [['Release', 'Release.new'], ['Release.gpg', 'Release.gpg.new'], ['InRelease', 'InRelease.new']]) {
+                const key = `dists/${suite}/${file}`;
+                const body = fs.readFileSync(path.join(env.WORK, suite, local));
+                for (let attempt = 1; ; attempt++) {
+                  const response = await put(key, body);
+                  if (response.ok) break;
+                  const retry = [401, 403].includes(response.status) || response.status >= 500;
+                  if (!retry || attempt === 6) {
+                    core.setFailed(`Uploading ${key} failed with HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+                    return;
+                  }
+                  await response.text();
+                  core.info(`Uploading ${key} failed with HTTP ${response.status}, attempt ${attempt} of 6; trying again.`);
+                  await new Promise((resolve) => setTimeout(resolve, attempt * 5000));
+                }
+                core.info(`Uploaded ${key}`);
+              }
+              core.notice(`Re-signed the suite ${suite}; valid for ${env.VALID_DAYS} more days.`);
+            }
