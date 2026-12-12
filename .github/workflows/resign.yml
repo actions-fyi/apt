@@ -8,20 +8,20 @@ name: Re-sign
 #
 # For each suite, stable and prerelease:
 # - Read Index reads Release and InRelease from the repository, uncached, and the release key from
-#   https://apt.actions.fyi/actions-fyi.asc. A suite that doesn't exist yet is skipped. It writes
-#   the new Release: the same text with a new Date, and a Valid-Until 7 days after it.
+#   https://apt.actions.fyi/actions-fyi.asc. A suite that doesn't exist yet is skipped.
 # - Check Index verifies that InRelease is signed by the release key, whose fingerprint is pinned
-#   here, and that its text is the Release read. So the job only re-dates text the release key
-#   already signed, never whatever the bucket holds.
-# - Check Expiry refuses a Release whose Valid-Until (or, for an index from before Valid-Until,
-#   its Date and 7 days) has passed: re-signing it would revive an index an attacker may have put
-#   back, and a lapsed index needs a release, or a person to look, not a re-sign.
+#   here, and keeps the text it signs. The job re-dates only that text, never whatever the bucket
+#   holds, so a Release that differs from it, such as one a failed upload left behind, is replaced.
+# - Re-date refuses an index whose Valid-Until (or, for an index from before Valid-Until, its Date
+#   and 7 days) has passed: re-signing it would revive an index an attacker may have put back, and
+#   a lapsed index needs a release, or a person to look, not a re-sign. It writes the new Release:
+#   the signed text with a new Date, and a Valid-Until 7 days after it.
 # - Sign Index logs in to OpenBao with the job's OIDC token and signs the new Release with the
 #   release key: clearsigned as InRelease, detached as Release.gpg.
 # - Check Signatures verifies both against the pinned fingerprint, and InRelease's text against
 #   the new Release.
-# - Upload Index reads Release once more and skips the suite if a release changed it meanwhile,
-#   whose own Release already has a fresh Valid-Until. It then reads short-lived R2 credentials
+# - Upload Index reads Release and InRelease once more and skips the suite if a release changed
+#   either meanwhile; the release's own Release has a fresh Valid-Until. It then reads short-lived R2 credentials
 #   from OpenBao and uploads Release, Release.gpg and InRelease, in that order.
 #
 # OpenBao's apt-resign role accepts only this file on main of this repository, on a schedule or a
@@ -75,8 +75,8 @@ jobs:
             echo "work=$(mktemp -d "$RUNNER_TEMP/resign.XXXXXXXX")"
             echo "gnupg=$(mktemp -d "$RUNNER_TEMP/resign-gnupg.XXXXXXXX")"
           } >> "$GITHUB_OUTPUT"
-      # Writes, for each suite that exists, <suite>/Release, <suite>/InRelease and <suite>/Release.new,
-      # and the release key as key.asc. Check Index trusts none of them until it has verified them.
+      # Writes, for each suite that exists, <suite>/Release and <suite>/InRelease, and the release key
+      # as key.asc. Check Index trusts none of them until it has verified them.
       - name: Read Index
         id: read
         uses: actions/github-script@v9.0.0
@@ -86,7 +86,7 @@ jobs:
           script: |
             const fs = require('node:fs');
             const path = require('node:path');
-            const { APT_URL, SUITES, VALID_DAYS, WORK } = process.env;
+            const { APT_URL, SUITES, WORK } = process.env;
             const read = async (file) => {
               const fresh = `run=${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
               const response = await fetch(`${APT_URL}/${file}?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
@@ -94,8 +94,6 @@ jobs:
               if (!response.ok) throw new Error(`Reading ${APT_URL}/${file} failed with HTTP ${response.status}.`);
               return response.text();
             };
-            // The format apt-ftparchive writes: Sat, 12 Dec 2026 18:16:11 +0000.
-            const stamp = (date) => date.toUTCString().replace(/GMT$/, '+0000');
 
             const key = await read('actions-fyi.asc');
             if (key === null) {
@@ -104,7 +102,6 @@ jobs:
             }
             fs.writeFileSync(path.join(WORK, 'key.asc'), key);
 
-            const now = new Date();
             const suites = [];
             for (const suite of SUITES.split(' ')) {
               const release = await read(`dists/${suite}/Release`);
@@ -117,28 +114,15 @@ jobs:
                 core.setFailed(`The suite ${suite} has only one of Release and InRelease.`);
                 return;
               }
-              const lines = release.split('\n');
-              const at = lines.findIndex((line) => line.startsWith('Date:'));
-              if (at < 0) {
-                core.setFailed(`The suite ${suite}'s Release has no Date.`);
-                return;
-              }
-              const fresh = lines.filter((line) => !line.startsWith('Valid-Until:'));
-              const date = fresh.findIndex((line) => line.startsWith('Date:'));
-              fresh.splice(date, 1,
-                `Date: ${stamp(now)}`,
-                `Valid-Until: ${stamp(new Date(now.getTime() + Number(VALID_DAYS) * 86400000))}`);
               fs.mkdirSync(path.join(WORK, suite));
               fs.writeFileSync(path.join(WORK, suite, 'Release'), release);
               fs.writeFileSync(path.join(WORK, suite, 'InRelease'), inRelease);
-              fs.writeFileSync(path.join(WORK, suite, 'Release.new'), fresh.join('\n'));
               suites.push(suite);
             }
             if (suites.length === 0) core.notice('No suite exists yet; nothing to re-sign.');
             core.setOutput('suites', suites.join(' '));
-      # VALIDSIG's last field is the primary key's fingerprint. A cleartext signature's text must be
-      # the Release read, up to what a cleartext signature normalizes: whitespace at the end of each
-      # line, and line breaks at the end of the text.
+      # VALIDSIG's last field is the primary key's fingerprint. gpg writes the signed text to
+      # <suite>/Release.signed; the step stops unless the signature is the release key's.
       - name: Check Index
         if: steps.read.outputs.suites != ''
         env:
@@ -154,18 +138,17 @@ jobs:
               END { n = NR; while (n > 0 && line[n] == "") n--; for (i = 1; i <= n; i++) print line[i] }' "$1"
           }
           for suite in $SUITES; do
-            status=$(gpg --batch --status-fd 1 --output "$WORK/$suite/InRelease.text" --verify "$WORK/$suite/InRelease" 2>/dev/null) || true
+            status=$(gpg --batch --status-fd 1 --output "$WORK/$suite/Release.signed" --verify "$WORK/$suite/InRelease" 2>/dev/null) || true
             if ! grep -qiE "^\[GNUPG:\] VALIDSIG .* $RELEASE_KEY_FINGERPRINT\$" <<< "$status"; then
               echo "::error::The suite $suite's InRelease isn't signed by the release key."
               exit 1
             fi
-            if ! cmp -s <(normalize "$WORK/$suite/InRelease.text") <(normalize "$WORK/$suite/Release"); then
-              echo "::error::The suite $suite's InRelease signs other text than its Release."
-              exit 1
+            if ! cmp -s <(normalize "$WORK/$suite/Release.signed") <(normalize "$WORK/$suite/Release"); then
+              echo "::warning::The suite $suite's Release differs from the text its InRelease signs; re-signing that text replaces it."
             fi
-            echo "The suite $suite's index is signed by the release key."
+            echo "The suite $suite's InRelease is signed by the release key."
           done
-      - name: Check Expiry
+      - name: Re-date
         if: steps.read.outputs.suites != ''
         uses: actions/github-script@v9.0.0
         env:
@@ -176,8 +159,12 @@ jobs:
             const fs = require('node:fs');
             const path = require('node:path');
             const { SUITES, VALID_DAYS, WORK } = process.env;
+            // The format apt-ftparchive writes: Sat, 12 Dec 2026 18:16:11 +0000.
+            const stamp = (date) => date.toUTCString().replace(/GMT$/, '+0000');
+            const now = new Date();
             for (const suite of SUITES.split(' ')) {
-              const release = fs.readFileSync(path.join(WORK, suite, 'Release'), 'utf8');
+              // gpg ends the signed text with one more line break than the file had.
+              const release = fs.readFileSync(path.join(WORK, suite, 'Release.signed'), 'utf8').replace(/\n+$/, '\n');
               const field = (name) => release.match(new RegExp(`^${name}:[ \\t]*(.*)$`, 'm'))?.[1].trim();
               const until = field('Valid-Until')
                 ? Date.parse(field('Valid-Until'))
@@ -191,6 +178,12 @@ jobs:
                 return;
               }
               core.info(`The suite ${suite}'s index is valid until ${new Date(until).toISOString()}.`);
+              const lines = release.split('\n').filter((line) => !line.startsWith('Valid-Until:'));
+              const date = lines.findIndex((line) => line.startsWith('Date:'));
+              lines.splice(date, 1,
+                `Date: ${stamp(now)}`,
+                `Valid-Until: ${stamp(new Date(now.getTime() + Number(VALID_DAYS) * 86400000))}`);
+              fs.writeFileSync(path.join(WORK, suite, 'Release.new'), lines.join('\n'));
             }
       # Logs in with the job's OIDC token, checks the release key's fingerprint and signs, all in one
       # step, so the OpenBao token never leaves this script.
@@ -304,18 +297,22 @@ jobs:
             const path = require('node:path');
             const env = process.env;
 
-            // A release that published meanwhile wrote its own Release, with a fresh Valid-Until;
+            // A release that published meanwhile wrote its own index, with a fresh Valid-Until;
             // uploading over it would drop its packages from the index.
             const suites = [];
             for (const suite of env.SUITES.split(' ')) {
-              const fresh = `run=${env.GITHUB_RUN_ID}.${env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
-              const response = await fetch(`${env.APT_URL}/dists/${suite}/Release?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
-              if (!response.ok) {
-                core.setFailed(`Reading the suite ${suite}'s Release again failed with HTTP ${response.status}.`);
-                return;
+              let changed = false;
+              for (const file of ['Release', 'InRelease']) {
+                const fresh = `run=${env.GITHUB_RUN_ID}.${env.GITHUB_RUN_ATTEMPT}.${Date.now()}`;
+                const response = await fetch(`${env.APT_URL}/dists/${suite}/${file}?${fresh}`, { headers: { 'cache-control': 'no-cache' } });
+                if (!response.ok) {
+                  core.setFailed(`Reading the suite ${suite}'s ${file} again failed with HTTP ${response.status}.`);
+                  return;
+                }
+                if (await response.text() !== fs.readFileSync(path.join(env.WORK, suite, file), 'utf8')) changed = true;
               }
-              if (await response.text() !== fs.readFileSync(path.join(env.WORK, suite, 'Release'), 'utf8')) {
-                core.notice(`The suite ${suite}'s Release changed during this run, so a release published it; skipping it.`);
+              if (changed) {
+                core.notice(`The suite ${suite}'s index changed during this run, so a release published it; skipping it.`);
                 continue;
               }
               suites.push(suite);
