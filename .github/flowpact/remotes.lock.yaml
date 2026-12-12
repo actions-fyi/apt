@@ -330,3 +330,26 @@ remotes:
       workflows:
         contents: read
         id-token: write
+  actions/github-script@v9.0.0:
+    sha: 3a2844b7e9c422d3c10d287c895573f7108da1b3
+    kind: action
+    using: node24
+    inputs:
+      script:
+        required: true
+      github-token:
+        default: ${{ github.token }}
+      debug:
+        default: ${{ runner.debug == '1' }}
+      user-agent:
+        default: actions/github-script
+      previews: {}
+      result-encoding:
+        default: json
+      retries:
+        default: '0'
+      retry-exempt-status-codes:
+        default: 400,401,403,404,422
+      base-url: {}
+    outputs:
+      - result
