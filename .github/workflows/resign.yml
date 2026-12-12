@@ -47,10 +47,12 @@ on:
 
 permissions: {}
 
-# One run on main at a time; a run never cancels another's uploads. Each merge group entry has its
-# own ref, refs/heads/gh-readonly-queue/main/pr-<number>-<sha>, so tests never wait for main.
+# One scheduled or manual run at a time; a run never cancels another's uploads. A pull request
+# (refs/pull/<number>/merge) and each merge group entry
+# (refs/heads/gh-readonly-queue/main/pr-<number>-<sha>) have their own group, so they neither wait
+# for those runs nor replace one that is pending.
 concurrency:
-  group: resign-${{ github.event_name == 'merge_group' && github.ref || 'main' }}
+  group: resign-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'main' || github.ref }}
   cancel-in-progress: false
 
 defaults:
