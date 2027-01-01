@@ -23,6 +23,10 @@ name: Re-sign
 # - Upload Index reads Release and InRelease once more and skips the suite if a release changed
 #   either meanwhile; the release's own Release has a fresh Valid-Until. It then reads short-lived R2 credentials
 #   from OpenBao and uploads Release, Release.gpg and InRelease, in that order.
+# - Send Heartbeat requests the address in the environment's secret HEARTBEAT_URL, if it is set, so
+#   that a monitor notices when this workflow stops running, which GitHub reports to nobody. It
+#   runs only once every suite that exists has a fresh signature, this run's or a newer release's.
+#   If no suite exists, nothing was renewed and it sends nothing.
 #
 # OpenBao's apt-resign role accepts only this file on main of this repository, on a schedule or a
 # manual run, in the environment cloudflare, which only main may deploy to. Its policies are
@@ -35,9 +39,9 @@ name: Re-sign
 # refs/heads/gh-readonly-queue/main/*, and whose only policy signs with the test key. Read Index
 # writes a test index, the suite test, instead of reading the repository; Check Index has nothing
 # signed to verify and is skipped; Re-date, Sign Index and Check Signatures run as they do on main,
-# with the test key; Upload Index is skipped. A pull request runs nothing, since OpenBao accepts no
-# pull request's token: the job is skipped, which passes a required check, and the merge queue
-# runs the test.
+# with the test key; Upload Index and Send Heartbeat are skipped. A pull request runs nothing, since
+# OpenBao accepts no pull request's token: the job is skipped, which passes a required check, and
+# the merge queue runs the test.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -63,8 +67,8 @@ jobs:
   resign:
     name: Re-sign
     if: github.event_name != 'pull_request'
-    # Talks to OpenBao, the apt repository and R2's S3 API, whose host OpenBao names at run time,
-    # so not on the egress firewall runner.
+    # Talks to OpenBao, the apt repository, R2's S3 API, whose host OpenBao names at run time, and the
+    # heartbeat's host, which only a secret names, so not on the egress firewall runner.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     # OpenBao's apt-resign role requires this environment, which only main may deploy to. The
@@ -455,3 +459,19 @@ jobs:
               }
               core.notice(`Re-signed the suite ${suite}; valid for ${env.VALID_DAYS} more days.`);
             }
+      # The signatures are renewed by now, so a heartbeat that can't be sent only warns; the monitor
+      # raises the alarm when it misses it. Whoever knows the address can fake a heartbeat, so curl's
+      # errors, which can name it, aren't printed.
+      - name: Send Heartbeat
+        if: steps.read.outputs.suites != '' && github.event_name != 'merge_group'
+        env:
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+        run: |
+          if [[ -z "$HEARTBEAT_URL" ]]; then
+            echo "The secret HEARTBEAT_URL isn't set; sending no heartbeat."
+          elif curl --fail --silent --globoff --proto '=https' --output /dev/null --max-time 10 \
+            --retry 3 --retry-all-errors --url "$HEARTBEAT_URL"; then
+            echo "Sent the heartbeat."
+          else
+            echo "::warning::Sending the heartbeat failed (curl exit code $?); the signatures are renewed."
+          fi
