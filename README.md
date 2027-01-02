@@ -1,5 +1,8 @@
 # apt.actions.fyi
 
+[![Phare badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fstatus.apt.actions.fyi%2Fshield-badges%2Fstatus.json&style=for-the-badge)](https://status.apt.actions.fyi)
+[![Phare badge](https://img.shields.io/endpoint?url=https%3A%2F%2Fstatus.apt.actions.fyi%2Fshield-badges%2Favailability.json&style=for-the-badge)](https://status.apt.actions.fyi)
+
 Install actions-fyi tools with apt on Debian, Ubuntu and their relatives, on amd64 or arm64.
 
 ## Add the repository
@@ -12,19 +15,6 @@ sudo curl -fsSL https://apt.actions.fyi/actions-fyi.asc -o /etc/apt/keyrings/act
 echo "deb [signed-by=/etc/apt/keyrings/actions-fyi.asc] https://apt.actions.fyi stable main" | sudo tee /etc/apt/sources.list.d/actions-fyi.list
 sudo apt update
 ```
-
-## Install a package
-
-```sh
-sudo apt install tuplip
-```
-
-New versions then arrive with your usual `sudo apt upgrade`.
-
-| Package | What it does | Suite |
-| --- | --- | --- |
-| [`tuplip`](https://github.com/actions-fyi/tuplip) | Generates, checks and pushes Docker tags | `stable` |
-| [`hvmc`](https://github.com/actions-fyi/hvmc) | Coordinates memory between Hyper-V hosts and guests | `prerelease` |
 
 ## Get pre-releases
 
